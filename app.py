@@ -358,94 +358,82 @@ def show_list(df, column, heading, empty_text):
 
 
 def selection_to_excel(opleidingen_df, varianten_df):
-    """Exporteer opleidingen en varianten naar twee opgemaakte tabbladen."""
+    """Exporteer de actuele selectie naar zeven logisch ingedeelde Excel-tabbladen."""
     output = BytesIO()
 
+    def merge_cluster_values(row):
+        values, seen = [], set()
+        for column in ["Cluster", "Cluster 2"]:
+            if column in row.index:
+                for value in split_cluster_values(row.get(column, "")):
+                    key = normalize_text(value)
+                    if key and key not in seen:
+                        seen.add(key); values.append(value)
+        return ", ".join(values)
+
     def prepare_export(df):
-        return df.drop(
-            columns=[
-                column
-                for column in df.columns
-                if column.startswith("_")
-                or column in {
-                    "Latitude",
-                    "Longitude",
-                    "Map Latitude",
-                    "Map Longitude",
-                }
-            ],
-            errors="ignore",
-        ).copy()
+        result = df.drop(columns=[c for c in df.columns if c.startswith("_") or c in {"Latitude", "Longitude", "Map Latitude", "Map Longitude"}], errors="ignore").copy()
+        if "Cluster" in result.columns or "Cluster 2" in result.columns:
+            result["Cluster"] = result.apply(merge_cluster_values, axis=1)
+            result = result.drop(columns=["Cluster 2"], errors="ignore")
+        return result.rename(columns={"2023":"Aantal studenten 2023", "2024":"Aantal studenten 2024", "2025":"Aantal studenten 2025"})
 
-    sheets = {
-        "Opleidingen": prepare_export(opleidingen_df),
-        "Varianten": prepare_export(varianten_df),
-    }
+    def cols(df, names): return [c for c in names if c in df.columns]
 
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        for sheet_name, export_df in sheets.items():
-            export_df.to_excel(
-                writer,
-                sheet_name=sheet_name,
-                index=False,
-            )
+    def municipality_forward(df):
+        result=df.copy()
+        if "GEMEENTENAAM" in result.columns:
+            order=list(result.columns); order.remove("GEMEENTENAAM")
+            pos=order.index("INSTELLINGSNAAM ACTUEEL")+1 if "INSTELLINGSNAAM ACTUEEL" in order else 0
+            order.insert(pos,"GEMEENTENAAM"); result=result[order]
+        return result
 
-            worksheet = writer.book[sheet_name]
-            worksheet.freeze_panes = "A2"
+    opleidingen=prepare_export(opleidingen_df); varianten=prepare_export(varianten_df)
 
-            # Tekstterugloop voor alle cellen en verticale uitlijning bovenaan.
-            for row in worksheet.iter_rows():
-                for cell in row:
-                    cell.alignment = Alignment(
-                        wrap_text=True,
-                        vertical="top",
-                    )
+    end_col="3 jarig gemiddelde studenten"
+    if end_col in opleidingen.columns:
+        opleidingen_algemeen=opleidingen.iloc[:, :opleidingen.columns.get_loc(end_col)+1].copy()
+        for c in ["Discipline","Cluster"]:
+            if c in opleidingen.columns and c not in opleidingen_algemeen.columns:
+                opleidingen_algemeen[c]=opleidingen[c]
+    else:
+        opleidingen_algemeen=opleidingen.copy()
 
-            # Beperk kolombreedtes zodat lange tekst daadwerkelijk terugloopt.
-            for column_number, cells in enumerate(
-                worksheet.iter_cols(),
-                start=1,
-            ):
-                cells = list(cells)
-                maximum_length = max(
-                    (
-                        len(str(cell.value))
-                        if cell.value is not None
-                        else 0
-                    )
-                    for cell in cells[:200]
-                )
-                worksheet.column_dimensions[
-                    get_column_letter(column_number)
-                ].width = min(
-                    max(maximum_length + 2, 12),
-                    35,
-                )
+    ids=cols(opleidingen,["OPLEIDINGSNAAM ACTUEEL","OPLEIDINGSCODE ACTUEEL"])
+    opleidingen_arbeid=opleidingen[ids+cols(opleidingen,LABOUR_COLUMNS)].copy()
+    if "OPLEIDINGSCODE ACTUEEL" in opleidingen_arbeid.columns:
+        opleidingen_arbeid=opleidingen_arbeid.drop_duplicates(subset=["OPLEIDINGSCODE ACTUEEL"],keep="first")
 
-            # Maak van ieder gevuld tabblad een echte Excel-tabel.
-            if not export_df.empty:
-                table_reference = (
-                    f"A1:{get_column_letter(worksheet.max_column)}"
-                    f"{worksheet.max_row}"
-                )
-                table_name = (
-                    "TabelOpleidingen"
-                    if sheet_name == "Opleidingen"
-                    else "TabelVarianten"
-                )
-                table = Table(
-                    displayName=table_name,
-                    ref=table_reference,
-                )
-                table.tableStyleInfo = TableStyleInfo(
-                    name="TableStyleMedium2",
-                    showFirstColumn=False,
-                    showLastColumn=False,
-                    showRowStripes=True,
-                    showColumnStripes=False,
-                )
-                worksheet.add_table(table)
+    prefix=cols(opleidingen,["INSTELLINGSNAAM ACTUEEL","GEMEENTENAAM","OPLEIDINGSNAAM ACTUEEL","OPLEIDINGSCODE ACTUEEL"])
+    opleidingen_varianten=opleidingen[prefix+cols(opleidingen,["Varianten","Overlap"])].copy()
 
+    varianten_algemeen=municipality_forward(varianten.drop(columns=[*LABOUR_COLUMNS,"Kenmerken","Overlap"],errors="ignore").copy())
+    varianten_kenmerken=varianten[cols(varianten,["INSTELLINGSNAAM ACTUEEL","GEMEENTENAAM","OPLEIDINGSNAAM ACTUEEL","OPLEIDINGSCODE ACTUEEL","Variant","Kenmerken","Overlap"])].copy()
+    varianten_volledig=municipality_forward(varianten.drop(columns=LABOUR_COLUMNS,errors="ignore").copy())
+
+    sheets=[
+        ("Opleidingen - Algemeen",opleidingen_algemeen,"4472C4","TabelOplAlgemeen"),
+        ("Opl - Arbeidsinformatie",opleidingen_arbeid,"4472C4","TabelOplArbeid"),
+        ("Opl - Varianten en overlap",opleidingen_varianten,"4472C4","TabelOplVarianten"),
+        ("Varianten - Algemeen",varianten_algemeen,"375623","TabelVarAlgemeen"),
+        ("Var - Kenmerken en overlap",varianten_kenmerken,"375623","TabelVarKenmerken"),
+        ("Opleidingen - Volledig",opleidingen,"7F7F7F","TabelOplVolledig"),
+        ("Varianten - Volledig",varianten_volledig,"7F7F7F","TabelVarVolledig"),
+    ]
+    with pd.ExcelWriter(output,engine="openpyxl") as writer:
+        for sheet_name,export_df,tab_color,table_name in sheets:
+            export_df.to_excel(writer,sheet_name=sheet_name,index=False)
+            ws=writer.book[sheet_name]; ws.freeze_panes="A2"; ws.sheet_properties.tabColor=tab_color
+            for row in ws.iter_rows():
+                for cell in row: cell.alignment=Alignment(wrap_text=True,vertical="top")
+            for n,cells in enumerate(ws.iter_cols(),start=1):
+                cells=list(cells); ml=max((len(str(c.value)) if c.value is not None else 0) for c in cells[:200])
+                ws.column_dimensions[get_column_letter(n)].width=min(max(ml+2,12),35)
+            if not export_df.empty and len(export_df.columns)>0:
+                ref=f"A1:{get_column_letter(ws.max_column)}{ws.max_row}"
+                table=Table(displayName=table_name,ref=ref)
+                table.tableStyleInfo=TableStyleInfo(name="TableStyleMedium2",showFirstColumn=False,showLastColumn=False,showRowStripes=True,showColumnStripes=False)
+                ws.add_table(table)
     return output.getvalue()
 
 def create_selected_study_keys(df):
